@@ -1,0 +1,108 @@
+# Local stack: frontend (nginx) -> backend (API) -> postgres <- worker -> mailpit
+#   App:     http://localhost:8080
+#   Mailpit: http://localhost:8025  (watch ticket emails arrive)
+
+x-backend-env: &backend-env
+  DATABASE_URL: postgres://${POSTGRES_USER:-tickets}:${POSTGRES_PASSWORD:-tickets}@postgres:5432/${POSTGRES_DB:-tickets}
+  TICKET_HMAC_SECRET: ${TICKET_HMAC_SECRET:-change-me-to-a-long-random-string}
+  TICKET_HMAC_SECRET_PREVIOUS: ${TICKET_HMAC_SECRET_PREVIOUS:-}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:-admin}
+  PUBLIC_URL: ${PUBLIC_URL:-http://localhost:8080}
+  DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-UTC}
+  RESEND_COOLDOWN_SECONDS: ${RESEND_COOLDOWN_SECONDS:-60}
+  TICKET_LOOKUP_MAX_MISSES: ${TICKET_LOOKUP_MAX_MISSES:-20}
+  TICKET_LOOKUP_WINDOW_SECONDS: ${TICKET_LOOKUP_WINDOW_SECONDS:-600}
+  # Browser -> frontend nginx -> backend: one proxy to trust.
+  TRUST_PROXY_HOPS: ${TRUST_PROXY_HOPS:-1}
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  SMTP_HOST: ${SMTP_HOST:-mailpit}
+  SMTP_PORT: ${SMTP_PORT:-1025}
+  SMTP_SECURE: ${SMTP_SECURE:-false}
+  SMTP_REQUIRE_TLS: ${SMTP_REQUIRE_TLS:-false}
+  SMTP_USER: ${SMTP_USER:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_FROM: ${SMTP_FROM:-DevOps Workshop <tickets@example.com>}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-tickets}
+      POSTGRES_USER: ${POSTGRES_USER:-tickets}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tickets}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit:v1.21
+    ports:
+      - "8025:8025" # web UI
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  backend:
+    build: ./backend
+    image: event-tickets/backend:local
+    environment:
+      <<: *backend-env
+      SERVICE_NAME: api
+      SEED_SAMPLE_DATA: ${SEED_SAMPLE_DATA:-true}
+    ports:
+      - "3000:3000" # handy for curl /metrics; the browser goes through the frontend
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/readyz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  worker:
+    image: event-tickets/backend:local # same image as the API...
+    command: ["node", "src/worker.js"] # ...different entrypoint
+    environment:
+      <<: *backend-env
+      SERVICE_NAME: worker
+      WORKER_POLL_INTERVAL_MS: ${WORKER_POLL_INTERVAL_MS:-2000}
+      EMAIL_MAX_ATTEMPTS: ${EMAIL_MAX_ATTEMPTS:-5}
+      EMAIL_BACKOFF_BASE_SECONDS: ${EMAIL_BACKOFF_BASE_SECONDS:-30}
+    ports:
+      - "9100:9100" # /healthz and /metrics
+    depends_on:
+      backend:
+        condition: service_healthy # backend has run the migrations
+      mailpit:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9100/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  frontend:
+    build: ./frontend
+    environment:
+      BACKEND_URL: http://backend:3000
+    ports:
+      - "${FRONTEND_PORT:-8080}:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  pgdata:

@@ -1,0 +1,20 @@
+# kubectl apply -k k8s/
+# The Secret is NOT listed here on purpose: create it first from secret.example.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: event-tickets
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - postgres.yaml
+  - mailpit.yaml
+  - backend.yaml
+  - worker.yaml
+  - frontend.yaml
+  - ingress.yaml
+# Point at your registry / pin the tag CI pushed:
+images:
+  - name: registry.gitlab.com/your-group/event-tickets/backend
+    newTag: latest
+  - name: registry.gitlab.com/your-group/event-tickets/frontend
+    newTag: latest

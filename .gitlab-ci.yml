@@ -1,0 +1,91 @@
+# lint -> test -> build (Kaniko) -> push to the GitLab container registry.
+# Images: $CI_REGISTRY_IMAGE/backend and $CI_REGISTRY_IMAGE/frontend,
+# tagged with the short commit SHA, plus "latest" on the default branch.
+
+stages:
+  - lint
+  - test
+  - build
+
+default:
+  image: node:20-alpine
+  interruptible: true
+
+variables:
+  npm_config_cache: "$CI_PROJECT_DIR/.npm"
+
+.npm-cache: &npm-cache
+  cache:
+    key:
+      files:
+        - backend/package-lock.json
+        - frontend/package-lock.json
+    paths:
+      - .npm/
+
+lint:backend:
+  stage: lint
+  <<: *npm-cache
+  script:
+    - cd backend
+    - npm ci --no-audit --no-fund
+    - npm run lint
+
+lint:frontend:
+  stage: lint
+  <<: *npm-cache
+  script:
+    - cd frontend
+    - npm ci --no-audit --no-fund
+    - npm run lint
+    - npm run build # catches compile errors early
+
+test:backend:
+  stage: test
+  <<: *npm-cache
+  services:
+    - name: postgres:16-alpine
+      alias: postgres
+  variables:
+    POSTGRES_DB: tickets_test
+    POSTGRES_USER: tickets
+    POSTGRES_PASSWORD: tickets
+    DATABASE_URL: postgres://tickets:tickets@postgres:5432/tickets_test
+  script:
+    - cd backend
+    - npm ci --no-audit --no-fund
+    - npm test
+
+# Kaniko builds images inside an unprivileged container (no Docker daemon needed).
+.kaniko:
+  stage: build
+  image:
+    name: gcr.io/kaniko-project/executor:v1.23.2-debug
+    entrypoint: [""]
+  script:
+    - mkdir -p /kaniko/.docker
+    - echo "{\"auths\":{\"${CI_REGISTRY}\":{\"username\":\"${CI_REGISTRY_USER}\",\"password\":\"${CI_REGISTRY_PASSWORD}\"}}}" > /kaniko/.docker/config.json
+    - DESTINATIONS="--destination ${CI_REGISTRY_IMAGE}/${COMPONENT}:${CI_COMMIT_SHORT_SHA}"
+    - |
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        DESTINATIONS="$DESTINATIONS --destination ${CI_REGISTRY_IMAGE}/${COMPONENT}:latest"
+      fi
+    - /kaniko/executor
+      --context "${CI_PROJECT_DIR}/${COMPONENT}"
+      --dockerfile "${CI_PROJECT_DIR}/${COMPONENT}/Dockerfile"
+      --cache=true
+      --cache-repo "${CI_REGISTRY_IMAGE}/cache"
+      $DESTINATIONS
+  rules:
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+build:backend:
+  extends: .kaniko
+  variables:
+    COMPONENT: backend
+
+build:frontend:
+  extends: .kaniko
+  variables:
+    COMPONENT: frontend

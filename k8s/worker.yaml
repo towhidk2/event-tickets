@@ -1,0 +1,51 @@
+# Email worker: same image as the API, different command. No Service:
+# nothing calls it; it only polls the database and talks to SMTP.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: event-tickets
+  labels:
+    app: worker
+spec:
+  replicas: 1 # safe to raise: rows are claimed with FOR UPDATE SKIP LOCKED
+  selector:
+    matchLabels:
+      app: worker
+  template:
+    metadata:
+      labels:
+        app: worker
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9100"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: worker
+          image: registry.gitlab.com/your-group/event-tickets/backend:latest
+          command: ["node", "src/worker.js"]
+          ports:
+            - name: metrics
+              containerPort: 9100
+          envFrom:
+            - configMapRef: { name: event-tickets-config }
+            - secretRef: { name: event-tickets-secrets }
+          env:
+            - name: SERVICE_NAME
+              value: worker
+          livenessProbe:
+            httpGet: { path: /healthz, port: metrics }
+            initialDelaySeconds: 15
+            periodSeconds: 15
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { cpu: 250m, memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
