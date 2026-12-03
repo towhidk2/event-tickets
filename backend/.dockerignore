@@ -1,6 +1,8 @@
 node_modules
 npm-debug.log
+*.log
 tests
 coverage
 .env
+.env.*
 eslint.config.js
