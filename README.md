@@ -87,7 +87,7 @@ backend/            API + worker (one image)
 frontend/           React app + nginx config
 docker-compose.yml  local stack
 .gitlab-ci.yml      lint -> test -> build images with Kaniko -> push
-.github/workflows/  GitHub Actions: lint -> test -> push to Docker Hub -> bump deployment repo
+.github/workflows/  GitHub Actions, one per app: lint -> test -> push to Docker Hub -> bump deployment repo
 .env.example        every setting, documented
 ```
 
@@ -215,15 +215,20 @@ It uses the project's built-in registry credentials, so no extra variables are n
 
 ## CI/CD (GitHub Actions)
 
-`.github/workflows/ci-cd.yml` runs only when a tag like `dev-1.0.0.1` is pushed:
-1. **lint** and **test**, as above.
-2. **build-and-push:** pushes `towhidk2/event-ticket-backend` and `towhidk2/event-ticket-frontend`
-   to Docker Hub, tagged `<version>-<short sha>` (e.g. `1.0.0.1-a1b2c3d`).
-3. **update-deployment:** commits the new image tag to the manifests in
-   `towhidk2/event-tickets-k8s-deployment`.
+Backend and frontend are released separately, each by its own tag and workflow:
+
+| Tag | Workflow | Image | Deployment repo files updated |
+|---|---|---|---|
+| `backend-dev-1.0.0.1` | `.github/workflows/backend-ci-cd.yml` | `towhidk2/event-ticket-backend` | `backend/deployment.yaml`, `worker/deployment.yaml` |
+| `frontend-dev-1.0.0.1` | `.github/workflows/frontend-ci-cd.yml` | `towhidk2/event-ticket-frontend` | `frontend/deployment.yaml` |
+
+Each workflow runs lint (and tests, for the backend), pushes the image to Docker Hub
+tagged `<version>-<short sha>` (e.g. `1.0.0.1-a1b2c3d`), then commits that tag to the
+manifests in `towhidk2/event-tickets-k8s-deployment`.
 
 ```bash
-git tag dev-1.0.0.1 && git push gh dev-1.0.0.1
+git tag backend-dev-1.0.0.1  && git push gh backend-dev-1.0.0.1
+git tag frontend-dev-1.0.0.1 && git push gh frontend-dev-1.0.0.1
 ```
 
 Repo secrets needed:

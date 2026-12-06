@@ -1,0 +1,148 @@
+# Frontend CI/CD. Runs only when a tag like frontend-dev-1.0.0.1 is pushed:
+#   lint & build -> build & push image to Docker Hub -> bump image tag in the deployment repo
+#
+# Image:  towhidk2/event-ticket-frontend:<version>-<short-sha>
+#         e.g. tag frontend-dev-1.0.0.1 on commit a1b2c3d... -> 1.0.0.1-a1b2c3d
+# Deploy: frontend/deployment.yaml
+#
+# Release:  git tag frontend-dev-1.0.0.1 && git push gh frontend-dev-1.0.0.1
+#
+# Required repo secrets (Settings -> Secrets and variables -> Actions):
+#   DOCKERHUB_TOKEN    Docker Hub access token with Read & Write scope
+#   DEPLOY_REPO_TOKEN  fine-grained GitHub token, Contents: Read and write,
+#                      on towhidk2/event-tickets-k8s-deployment only
+
+name: Frontend CI/CD
+
+on:
+  push:
+    tags:
+      - "frontend-dev-[0-9]+.[0-9]+.[0-9]+.[0-9]+"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  COMPONENT: frontend
+  IMAGE_NAME: towhidk2/event-ticket-frontend
+  DOCKERHUB_USERNAME: towhidk2
+  DEPLOY_REPO: towhidk2/event-tickets-k8s-deployment
+  DEPLOY_BRANCH: main
+  DEPLOY_FILES: frontend/deployment.yaml
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ steps.v.outputs.image_tag }}
+    steps:
+      - name: Derive image tag from git tag
+        id: v
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if ! [[ "$TAG" =~ ^${COMPONENT}-dev-([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Tag '$TAG' must look like ${COMPONENT}-dev-1.0.0.1"
+            exit 1
+          fi
+          IMAGE_TAG="${BASH_REMATCH[1]}-${GITHUB_SHA::7}"
+          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Image tag: ${IMAGE_TAG}"
+
+  lint:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm run build # catches compile errors early
+
+  build-and-push:
+    needs: [version, lint]
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: towhidk2/event-ticket-frontend:${{ needs.version.outputs.image_tag }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          file: frontend/Dockerfile
+          push: true
+          tags: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.version.outputs.image_tag }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+      - name: Summary
+        run: echo "Pushed \`${IMAGE}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  update-deployment:
+    needs: [version, build-and-push]
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_TAG: ${{ needs.version.outputs.image_tag }}
+    steps:
+      - name: Check out deployment repo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.DEPLOY_REPO }}
+          ref: ${{ env.DEPLOY_BRANCH }}
+          token: ${{ secrets.DEPLOY_REPO_TOKEN }}
+
+      - name: Update image tag
+        run: |
+          set -euo pipefail
+          for f in ${DEPLOY_FILES}; do
+            grep -qE "image: (docker\.io/)?${IMAGE_NAME}:" "$f" \
+              || { echo "::error::${IMAGE_NAME} not found in $f"; exit 1; }
+            sed -i -E "s|(image: (docker\.io/)?${IMAGE_NAME}):[^[:space:]]+|\1:${IMAGE_TAG}|" "$f"
+          done
+          git diff
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "Already at ${IMAGE_TAG}, nothing to commit."
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Deploy ${COMPONENT} ${IMAGE_TAG}" \
+            -m "From ${GITHUB_REPOSITORY}@${GITHUB_SHA} (tag ${GITHUB_REF_NAME})"
+          # The backend workflow may push at the same time; it edits other files,
+          # so a rebase and retry is enough.
+          for i in 1 2 3 4 5; do
+            git push origin "HEAD:${DEPLOY_BRANCH}" && exit 0
+            sleep $((i * 2))
+            git pull --rebase origin "${DEPLOY_BRANCH}"
+          done
+          echo "::error::Could not push to ${DEPLOY_REPO}"; exit 1
+
+      - name: Summary
+        run: echo "Updated \`${DEPLOY_REPO}\` (${DEPLOY_FILES}) to \`${IMAGE_TAG}\`" >> "$GITHUB_STEP_SUMMARY"
