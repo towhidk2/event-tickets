@@ -1,5 +1,5 @@
 # Runs only when a tag like dev-1.0.0.1 is pushed:
-#   lint -> test -> build & push to Docker Hub.
+#   lint -> test -> build & push to Docker Hub -> bump image tags in the deployment repo.
 #
 # Images:
 #   towhidk2/event-ticket-backend:<version>-<short-sha>
@@ -8,8 +8,10 @@
 #
 # Release:  git tag dev-1.0.0.1 && git push gh dev-1.0.0.1
 #
-# Required repo secret (Settings -> Secrets and variables -> Actions):
-#   DOCKERHUB_TOKEN  Docker Hub access token with Read & Write scope
+# Required repo secrets (Settings -> Secrets and variables -> Actions):
+#   DOCKERHUB_TOKEN    Docker Hub access token with Read & Write scope
+#   DEPLOY_REPO_TOKEN  fine-grained GitHub token, Contents: Read and write,
+#                      on towhidk2/event-tickets-k8s-deployment only
 
 name: CI/CD
 
@@ -27,6 +29,8 @@ permissions:
 
 env:
   DOCKERHUB_USERNAME: towhidk2
+  DEPLOY_REPO: towhidk2/event-tickets-k8s-deployment
+  DEPLOY_BRANCH: main
 
 jobs:
   version:
@@ -145,3 +149,54 @@ jobs:
 
       - name: Summary
         run: echo "Pushed \`${IMAGE}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  update-deployment:
+    needs: [version, build-and-push]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: deployment-repo # one writer at a time
+      cancel-in-progress: false
+    env:
+      IMAGE_TAG: ${{ needs.version.outputs.image_tag }}
+    steps:
+      - name: Check out deployment repo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.DEPLOY_REPO }}
+          ref: ${{ env.DEPLOY_BRANCH }}
+          token: ${{ secrets.DEPLOY_REPO_TOKEN }}
+
+      - name: Update image tags
+        run: |
+          set -euo pipefail
+          bump() { # <image> <file>...
+            local image="$1"; shift
+            for f in "$@"; do
+              grep -qE "image: (docker\.io/)?${image}:" "$f" \
+                || { echo "::error::${image} not found in $f"; exit 1; }
+              sed -i -E "s|(image: (docker\.io/)?${image}):[^[:space:]]+|\1:${IMAGE_TAG}|" "$f"
+            done
+          }
+          bump towhidk2/event-ticket-backend  k8s/backend.yaml k8s/worker.yaml
+          bump towhidk2/event-ticket-frontend k8s/frontend.yaml
+          git diff
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "Already at ${IMAGE_TAG}, nothing to commit."
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Deploy ${IMAGE_TAG}" \
+            -m "From ${GITHUB_REPOSITORY}@${GITHUB_SHA} (tag ${GITHUB_REF_NAME})"
+          for i in 1 2 3; do
+            git push origin "HEAD:${DEPLOY_BRANCH}" && exit 0
+            git pull --rebase origin "${DEPLOY_BRANCH}"
+          done
+          echo "::error::Could not push to ${DEPLOY_REPO}"; exit 1
+
+      - name: Summary
+        run: echo "Updated \`${DEPLOY_REPO}\` to \`${IMAGE_TAG}\`" >> "$GITHUB_STEP_SUMMARY"

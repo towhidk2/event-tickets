@@ -85,9 +85,9 @@ backend/            API + worker (one image)
   migrations/       plain SQL, applied in order on startup
   tests/            node:test + supertest against a real Postgres
 frontend/           React app + nginx config
-k8s/                Kubernetes manifests (kustomize)
 docker-compose.yml  local stack
 .gitlab-ci.yml      lint -> test -> build images with Kaniko -> push
+.github/workflows/  GitHub Actions: lint -> test -> push to Docker Hub -> bump deployment repo
 .env.example        every setting, documented
 ```
 
@@ -196,34 +196,9 @@ Logs are JSON, one object per line on stdout (pino), with a `service` field of `
 
 ## Deploy to Kubernetes
 
-The manifests in `k8s/` target any cluster with an nginx ingress controller.
-
-```bash
-# 1. Build and push images (or let GitLab CI do it), then set the image names/tags
-#    in k8s/kustomization.yaml (the `images:` section).
-
-# 2. Create the namespace and the secret (the secret is not in git)
-kubectl apply -f k8s/namespace.yaml
-cp k8s/secret.example.yaml k8s/secret.yaml   # edit the values: openssl rand -hex 32
-kubectl apply -f k8s/secret.yaml
-
-# 3. Set your hostname in k8s/ingress.yaml and PUBLIC_URL in k8s/configmap.yaml, then:
-kubectl apply -k k8s/
-
-# 4. Watch it come up
-kubectl -n event-tickets get pods -w
-
-# Demo inbox
-kubectl -n event-tickets port-forward svc/mailpit 8025:8025
-```
-
-What gets deployed:
-- **postgres:** a StatefulSet with a 1 Gi PVC and a headless Service.
-- **backend:** a Deployment with 2 replicas, readiness `/readyz`, liveness `/healthz`, resource limits, non-root and a read-only filesystem.
-- **worker:** a Deployment with 1 replica and no Service, with liveness on `:9100/healthz`.
-- **frontend:** a Deployment and a Service.
-- **ingress:** TLS for your host. HTTPS is needed for the phone camera.
-- **mailpit:** a demo SMTP server with a web inbox.
+The Kubernetes manifests live in a separate repo:
+[towhidk2/event-tickets-k8s-deployment](https://github.com/towhidk2/event-tickets-k8s-deployment).
+See its README for how to deploy. CI keeps the image tags there up to date.
 
 Migrations run on API and worker startup behind a Postgres advisory lock, so several replicas starting at once is safe.
 
@@ -238,6 +213,24 @@ To use a real SMTP provider, change `SMTP_*` in the ConfigMap and put `SMTP_USER
 
 It uses the project's built-in registry credentials, so no extra variables are needed.
 
+## CI/CD (GitHub Actions)
+
+`.github/workflows/ci-cd.yml` runs only when a tag like `dev-1.0.0.1` is pushed:
+1. **lint** and **test**, as above.
+2. **build-and-push:** pushes `towhidk2/event-ticket-backend` and `towhidk2/event-ticket-frontend`
+   to Docker Hub, tagged `<version>-<short sha>` (e.g. `1.0.0.1-a1b2c3d`).
+3. **update-deployment:** commits the new image tag to the manifests in
+   `towhidk2/event-tickets-k8s-deployment`.
+
+```bash
+git tag dev-1.0.0.1 && git push gh dev-1.0.0.1
+```
+
+Repo secrets needed:
+- `DOCKERHUB_TOKEN`: Docker Hub access token with Read & Write scope.
+- `DEPLOY_REPO_TOKEN`: fine-grained GitHub token with **Contents: Read and write**
+  on `towhidk2/event-tickets-k8s-deployment` only.
+
 ## Workshop exercises
 
 1. **Watch the outbox work.**
@@ -249,7 +242,7 @@ It uses the project's built-in registry credentials, so no extra variables are n
 2. **Add a Redis cache for the event list.**
    - Cache `GET /api/events` for a few seconds.
    - Invalidate it on registration and on event create/edit.
-   - Add a `redis` service to Compose and a Deployment in `k8s/`.
+   - Add a `redis` service to Compose and a Deployment in the deployment repo.
    - Keep the API stateless: the cache lives in Redis, not in process memory.
 3. **Add an HPA for the API tier and load-test registration.**
    - Create a `HorizontalPodAutoscaler` for `deployment/backend` on CPU. You need metrics-server, and the API already has CPU requests set.

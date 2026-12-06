@@ -12,11 +12,6 @@ coverage/
 # Vite convention: anything ending in .local is machine-specific (e.g. .env.development.local)
 *.local
 
-# --- Kubernetes secrets ---
-# Only the template is tracked; filled-in copies (secret.yaml, secret-prod.yaml, ...) are not.
-k8s/*secret*.yaml
-!k8s/secret.example.yaml
-
 # --- Keys and certificates ---
 *.pem
 *.key
