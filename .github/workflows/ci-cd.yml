@@ -177,8 +177,8 @@ jobs:
               sed -i -E "s|(image: (docker\.io/)?${image}):[^[:space:]]+|\1:${IMAGE_TAG}|" "$f"
             done
           }
-          bump towhidk2/event-ticket-backend  k8s/backend.yaml k8s/worker.yaml
-          bump towhidk2/event-ticket-frontend k8s/frontend.yaml
+          bump towhidk2/event-ticket-backend  backend/deployment.yaml worker/deployment.yaml
+          bump towhidk2/event-ticket-frontend frontend/deployment.yaml
           git diff
 
       - name: Commit and push
