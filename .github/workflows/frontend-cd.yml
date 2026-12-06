@@ -1,0 +1,126 @@
+# Frontend CD. Updates the frontend image tag in the deployment repo.
+#
+# Runs:
+#   - automatically, after "Frontend CI" succeeds for a frontend-dev-X.X.X.X tag
+#     (tag frontend-dev-1.0.0.1 on commit a1b2c3d... -> image tag 1.0.0.1-a1b2c3d)
+#   - by hand (Actions -> Frontend CD -> Run workflow) with an image tag that is
+#     already on Docker Hub, e.g. to roll back to 1.0.0.1-a1b2c3d
+#
+# Updates: frontend/deployment.yaml
+#
+# Required repo secrets (Settings -> Secrets and variables -> Actions):
+#   DOCKERHUB_TOKEN    Docker Hub access token (used to check the image exists)
+#   DEPLOY_REPO_TOKEN  fine-grained GitHub token, Contents: Read and write,
+#                      on towhidk2/event-tickets-k8s-deployment only
+
+name: Frontend CD
+
+on:
+  workflow_run:
+    workflows: ["Frontend CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy, e.g. 1.0.0.1-a1b2c3d"
+        required: true
+        type: string
+
+# One deploy of this app at a time; never cancel one half-way.
+concurrency:
+  group: frontend-cd
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  COMPONENT: frontend
+  IMAGE_NAME: towhidk2/event-ticket-frontend
+  DOCKERHUB_USERNAME: towhidk2
+  DEPLOY_REPO: towhidk2/event-tickets-k8s-deployment
+  DEPLOY_BRANCH: main
+  DEPLOY_FILES: frontend/deployment.yaml
+
+jobs:
+  update-deployment:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Work out image tag
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.image_tag }}
+          CI_REF: ${{ github.event.workflow_run.head_branch }} # the git tag CI ran for
+          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            IMAGE_TAG="$INPUT_TAG"
+            SOURCE="manual run by ${GITHUB_ACTOR}"
+          else
+            if ! [[ "$CI_REF" =~ ^${COMPONENT}-dev-([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+              echo "::error::CI ran for '$CI_REF', not a ${COMPONENT}-dev-X.X.X.X tag"
+              exit 1
+            fi
+            IMAGE_TAG="${BASH_REMATCH[1]}-${CI_SHA::7}"
+            SOURCE="${GITHUB_REPOSITORY}@${CI_SHA} (tag ${CI_REF})"
+          fi
+          if ! [[ "$IMAGE_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{7}$ ]]; then
+            echo "::error::Image tag '$IMAGE_TAG' must look like 1.0.0.1-a1b2c3d"
+            exit 1
+          fi
+          echo "IMAGE_TAG=$IMAGE_TAG" >> "$GITHUB_ENV"
+          echo "SOURCE=$SOURCE" >> "$GITHUB_ENV"
+          echo "Deploying ${IMAGE_NAME}:${IMAGE_TAG} ($SOURCE)"
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Check the image exists
+        run: |
+          docker buildx imagetools inspect "${IMAGE_NAME}:${IMAGE_TAG}" > /dev/null \
+            || { echo "::error::${IMAGE_NAME}:${IMAGE_TAG} is not on Docker Hub"; exit 1; }
+
+      - name: Check out deployment repo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.DEPLOY_REPO }}
+          ref: ${{ env.DEPLOY_BRANCH }}
+          token: ${{ secrets.DEPLOY_REPO_TOKEN }}
+
+      - name: Update image tag
+        run: |
+          set -euo pipefail
+          for f in ${DEPLOY_FILES}; do
+            grep -qE "image: (docker\.io/)?${IMAGE_NAME}:" "$f" \
+              || { echo "::error::${IMAGE_NAME} not found in $f"; exit 1; }
+            sed -i -E "s|(image: (docker\.io/)?${IMAGE_NAME}):[^[:space:]]+|\1:${IMAGE_TAG}|" "$f"
+          done
+          git diff
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "Already at ${IMAGE_TAG}, nothing to commit."
+            exit 0
+          fi
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Deploy ${COMPONENT} ${IMAGE_TAG}" -m "From ${SOURCE}"
+          # The backend CD may push at the same time; it edits other files,
+          # so a rebase and retry is enough.
+          for i in 1 2 3 4 5; do
+            git push origin "HEAD:${DEPLOY_BRANCH}" && exit 0
+            sleep $((i * 2))
+            git pull --rebase origin "${DEPLOY_BRANCH}"
+          done
+          echo "::error::Could not push to ${DEPLOY_REPO}"; exit 1
+
+      - name: Summary
+        run: echo "Updated \`${DEPLOY_REPO}\` (${DEPLOY_FILES}) to \`${IMAGE_NAME}:${IMAGE_TAG}\`" >> "$GITHUB_STEP_SUMMARY"

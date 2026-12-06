@@ -1,0 +1,113 @@
+# Backend CI. Runs only when a tag like backend-dev-1.0.0.1 is pushed:
+#   lint & test -> build & push to Docker Hub
+#   On success, backend-cd.yml updates the deployment repo.
+#
+# Image:  towhidk2/event-ticket-backend:<version>-<short-sha>
+#         e.g. tag backend-dev-1.0.0.1 on commit a1b2c3d... -> 1.0.0.1-a1b2c3d
+#
+# Release:  git tag backend-dev-1.0.0.1 && git push gh backend-dev-1.0.0.1
+#
+# Required repo secret (Settings -> Secrets and variables -> Actions):
+#   DOCKERHUB_TOKEN    Docker Hub access token with Read & Write scope
+
+name: Backend CI
+
+on:
+  push:
+    tags:
+      - "backend-dev-[0-9]+.[0-9]+.[0-9]+.[0-9]+"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  COMPONENT: backend
+  IMAGE_NAME: towhidk2/event-ticket-backend
+  DOCKERHUB_USERNAME: towhidk2
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: tickets_test
+          POSTGRES_USER: tickets
+          POSTGRES_PASSWORD: tickets
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tickets -d tickets_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://tickets:tickets@localhost:5432/tickets_test
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run lint
+      - run: npm test
+
+  build-and-push:
+    needs: [lint-and-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      # The tag filter above already restricts the format; this check is a backstop.
+      # The short SHA comes from the checked-out commit, the same commit CD sees as
+      # workflow_run.head_sha, so both work out the same image tag.
+      - name: Derive image tag from git tag
+        id: v
+        run: |
+          set -euo pipefail
+          if ! [[ "$GITHUB_REF_NAME" =~ ^${COMPONENT}-dev-([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' must look like ${COMPONENT}-dev-1.0.0.1"
+            exit 1
+          fi
+          SHA="$(git rev-parse HEAD)"
+          IMAGE_TAG="${BASH_REMATCH[1]}-${SHA::7}"
+          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "IMAGE=${IMAGE_NAME}:${IMAGE_TAG}" >> "$GITHUB_ENV"
+          echo "Image: ${IMAGE_NAME}:${IMAGE_TAG}"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ env.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          file: backend/Dockerfile
+          push: true
+          tags: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.v.outputs.image_tag }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+      - name: Summary
+        run: echo "Pushed \`${IMAGE}\`" >> "$GITHUB_STEP_SUMMARY"

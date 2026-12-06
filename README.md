@@ -87,7 +87,7 @@ backend/            API + worker (one image)
 frontend/           React app + nginx config
 docker-compose.yml  local stack
 .gitlab-ci.yml      lint -> test -> build images with Kaniko -> push
-.github/workflows/  GitHub Actions, one per app: lint -> test -> push to Docker Hub -> bump deployment repo
+.github/workflows/  GitHub Actions: CI (lint -> test -> push to Docker Hub) and CD (bump deployment repo), per app
 .env.example        every setting, documented
 ```
 
@@ -215,21 +215,26 @@ It uses the project's built-in registry credentials, so no extra variables are n
 
 ## CI/CD (GitHub Actions)
 
-Backend and frontend are released separately, each by its own tag and workflow:
+Backend and frontend are released separately, each by its own tag. Each app has a CI
+workflow (build and push the image) and a CD workflow (update the deployment repo):
 
-| Tag | Workflow | Image | Deployment repo files updated |
+| Tag | CI | CD | Deployment repo files updated |
 |---|---|---|---|
-| `backend-dev-1.0.0.1` | `.github/workflows/backend-ci-cd.yml` | `towhidk2/event-ticket-backend` | `backend/deployment.yaml`, `worker/deployment.yaml` |
-| `frontend-dev-1.0.0.1` | `.github/workflows/frontend-ci-cd.yml` | `towhidk2/event-ticket-frontend` | `frontend/deployment.yaml` |
+| `backend-dev-1.0.0.1` | `backend-ci.yml` | `backend-cd.yml` | `backend/deployment.yaml`, `worker/deployment.yaml` |
+| `frontend-dev-1.0.0.1` | `frontend-ci.yml` | `frontend-cd.yml` | `frontend/deployment.yaml` |
 
-Each workflow runs lint (and tests, for the backend), pushes the image to Docker Hub
-tagged `<version>-<short sha>` (e.g. `1.0.0.1-a1b2c3d`), then commits that tag to the
-manifests in `towhidk2/event-tickets-k8s-deployment`.
+1. **CI** (in `.github/workflows/`) runs lint (and tests, for the backend), then pushes
+   `towhidk2/event-ticket-<app>` to Docker Hub tagged `<version>-<short sha>`, e.g. `1.0.0.1-a1b2c3d`.
+2. **CD** starts automatically when CI succeeds, and commits that image tag to the
+   manifests in `towhidk2/event-tickets-k8s-deployment`.
 
 ```bash
 git tag backend-dev-1.0.0.1  && git push gh backend-dev-1.0.0.1
 git tag frontend-dev-1.0.0.1 && git push gh frontend-dev-1.0.0.1
 ```
+
+To roll back or redeploy, run the CD workflow by hand (Actions -> Backend CD / Frontend CD
+-> Run workflow) with an image tag already on Docker Hub, e.g. `1.0.0.1-a1b2c3d`.
 
 Repo secrets needed:
 - `DOCKERHUB_TOKEN`: Docker Hub access token with Read & Write scope.
